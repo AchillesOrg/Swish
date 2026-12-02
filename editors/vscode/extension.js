@@ -1,5 +1,6 @@
 const vscode = require("vscode");
 const cp = require("child_process");
+const fs = require("fs");
 
 let proc = null;
 let nextId = 1;
@@ -45,7 +46,10 @@ function handleData(chunk) {
 }
 
 function activate(context) {
-  const swishBin = vscode.workspace.getConfiguration("swish").get("path") || "swish";
+  let swishBin = vscode.workspace.getConfiguration("swish").get("path") || "swish";
+  if (swishBin === "swish" && fs.existsSync("/opt/homebrew/bin/swish")) {
+    swishBin = "/opt/homebrew/bin/swish";
+  }
   proc = cp.spawn(swishBin, ["lsp"], { stdio: ["pipe", "pipe", "pipe"] });
   proc.stdout.on("data", handleData);
   requestLsp("initialize", { processId: process.pid, rootUri: null, capabilities: {} });
