@@ -1,0 +1,40 @@
+{
+  "name": "swish-lang",
+  "displayName": "Swish",
+  "description": "Syntax highlighting and Xcode-style autocompletion (LSP) for Swish",
+  "version": "0.1.0",
+  "publisher": "AchillesOrg",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": ["Programming Languages"],
+  "activationEvents": ["onLanguage:swish"],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "swish",
+        "aliases": ["Swish", "swish"],
+        "extensions": [".swish"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "swish",
+        "scopeName": "source.swish",
+        "path": "./syntaxes/swish.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Swish",
+      "properties": {
+        "swish.path": {
+          "type": "string",
+          "default": "swish",
+          "description": "Path to the swish binary (used to launch `swish lsp`)."
+        }
+      }
+    }
+  }
+}

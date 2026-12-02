@@ -1,0 +1,28 @@
+// xtop — Hardware & Live Load CLI written in Swish
+// Build: swish build examples/xtop.swish xtop
+// Run:   swish run examples/xtop.swish --system
+
+cli xtop {
+    flag --system "Show hardware and OS info" {
+        print("""
+        --- xtop ---
+        Model: \(sys.model)
+        CPU:   \(sys.cpu)
+        OS:    \(sys.osVersion)
+        RAM:   \(sys.memoryGB) GB
+        Load:  \(sys.loadPercent)%
+        """)
+    }
+
+    flag --load "Show live CPU load" {
+        print("--- Live Load ---")
+        repeat 5 {
+            print("Load: \(sys.loadPercent)%")
+            sleep(2s)
+        }
+    }
+
+    flag --info "Run fastfetch" {
+        print($("fastfetch"))
+    }
+}

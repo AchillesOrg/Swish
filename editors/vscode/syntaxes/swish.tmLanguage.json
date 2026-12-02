@@ -1,0 +1,12 @@
+{
+  "scopeName": "source.swish",
+  "patterns": [
+    { "name": "comment.line.double-slash.swish", "match": "//.*$" },
+    { "name": "string.quoted.triple.swish", "begin": "\"\"\"", "end": "\"\"\"" },
+    { "name": "string.quoted.double.swish", "begin": "\"", "end": "\"" },
+    { "name": "keyword.control.swish", "match": "\\b(cli|flag|default|repeat|if|else|for|while|return|let|var|func|struct)\\b" },
+    { "name": "support.function.swish", "match": "\\b(print|sleep)\\b|\\$\\(" },
+    { "name": "support.variable.swish", "match": "\\bsys\\.(model|cpu|osVersion|memoryGB|loadPercent|cores|hostname|user)\\b" },
+    { "name": "constant.numeric.swish", "match": "\\b[0-9]+(\\.[0-9]+)?s?\\b" }
+  ]
+}

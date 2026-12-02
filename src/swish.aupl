@@ -1,0 +1,895 @@
+// ============================================================================
+// Swish — Fast, Easy Swift-for-CLI Language
+// Compiler, CLI, and Built-in Language Server (LSP)
+// Written 100% in AUPL (Achilles Universal Programming Language)
+//
+// Usage:
+//   swish build <file.swish> [output]
+//   swish run   <file.swish> [args...]
+//   swish emit  <file.swish>
+//   swish lsp
+//   swish --help | --version
+// ============================================================================
+
+const OS_MACOS = 1;
+const OS_LINUX = 2;
+
+const SRC_CAP = 524288;
+const OUT_CAP = 1048576;
+const LSP_CAP = 524288;
+const MAX_FLAGS = 64;
+
+var g_envp: i64 = 0;
+
+// Compiler buffers
+var g_src: i64 = 0;
+var g_src_len: i64 = 0;
+var g_out: i64 = 0;
+var g_out_len: i64 = 0;
+
+// CLI flag metadata for auto-generated --help
+var g_cli_name_ptr: i64 = 0;
+var g_cli_name_len: i64 = 0;
+var g_flag_name_ptr: i64 = 0;
+var g_flag_name_len: i64 = 0;
+var g_flag_desc_ptr: i64 = 0;
+var g_flag_desc_len: i64 = 0;
+var g_flag_body_ptr: i64 = 0;
+var g_flag_body_len: i64 = 0;
+var g_flag_count: i64 = 0;
+var g_default_ptr: i64 = 0;
+var g_default_len: i64 = 0;
+
+// LSP buffers
+var g_lsp_buf: i64 = 0;
+var g_lsp_doc: i64 = 0;
+var g_lsp_doc_len: i64 = 0;
+var g_lsp_resp: i64 = 0;
+var g_lsp_resp_len: i64 = 0;
+
+// ============================================================================
+// 1. OS & String Utilities
+// ============================================================================
+
+fn os_read(fd: i64, buf: i64, len: i64) -> i64 {
+    if (target_os() == OS_MACOS) { return syscall(3, fd, buf, len); }
+    return syscall(0, fd, buf, len);
+}
+
+fn os_write(fd: i64, buf: i64, len: i64) -> i64 {
+    if (target_os() == OS_MACOS) { return syscall(4, fd, buf, len); }
+    return syscall(1, fd, buf, len);
+}
+
+fn os_open_read(path: i64) -> i64 {
+    if (target_os() == OS_MACOS) { return syscall(5, path, 0, 0); }
+    return syscall(2, path, 0, 0);
+}
+
+fn os_open_write(path: i64) -> i64 {
+    if (target_os() == OS_MACOS) { return syscall(5, path, 0x601, 420); }
+    return syscall(2, path, 0x241, 420);
+}
+
+fn os_close(fd: i64) -> i64 {
+    if (target_os() == OS_MACOS) { return syscall(6, fd); }
+    return syscall(3, fd);
+}
+
+fn os_unlink(path: i64) -> i64 {
+    if (target_os() == OS_MACOS) { return syscall(10, path); }
+    return syscall(87, path);
+}
+
+fn os_alloc(size: i64) -> i64 {
+    if (target_os() == OS_MACOS) { return syscall(197, 0, size, 3, 0x1002, -1, 0); }
+    return syscall(9, 0, size, 3, 0x22, -1, 0);
+}
+
+fn os_spawn_wait(path: i64, av: i64) -> i64 {
+    if (target_os() == OS_MACOS) {
+        let pid: i64 = 0;
+        let status: i64 = 0;
+        let r = syscall(244, &pid, path, 0, av, g_envp);
+        if (r != 0) {
+            return -1;
+        }
+        syscall(7, pid & 0xFFFFFFFF, &status, 0, 0);
+        return (status >> 8) & 0xFF;
+    }
+    let pid = syscall(57);
+    if (pid == 0) {
+        syscall(59, path, av, g_envp);
+        syscall(60, 127);
+    }
+    if (pid < 0) { return -1; }
+    let status: i64 = 0;
+    syscall(61, pid, &status, 0, 0);
+    return (status >> 8) & 0xFF;
+}
+
+fn str_len(s: i64) -> i64 {
+    let n = 0;
+    while (load8(s + n) != 0) { n = n + 1; }
+    return n;
+}
+
+fn str_eq(a: i64, b: i64) -> i64 {
+    let i = 0;
+    while (true) {
+        let ca = load8(a + i);
+        let cb = load8(b + i);
+        if (ca != cb) { return 0; }
+        if (ca == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn starts_with(buf: i64, pos: i64, limit: i64, lit: i64) -> i64 {
+    let n = str_len(lit);
+    if (pos + n > limit) { return 0; }
+    let i = 0;
+    while (i < n) {
+        if (load8(buf + pos + i) != load8(lit + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn is_ident_char(c: i64) -> i64 {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+        return 1;
+    }
+    return 0;
+}
+
+fn is_space(c: i64) -> i64 {
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { return 1; }
+    return 0;
+}
+
+fn print(s: i64) { os_write(1, s, str_len(s)); }
+fn eprint(s: i64) { os_write(2, s, str_len(s)); }
+
+fn write_all(fd: i64, buf: i64, len: i64) -> i64 {
+    let w = 0;
+    while (w < len) {
+        let n = os_write(fd, buf + w, len - w);
+        if (n <= 0) { return -1; }
+        w = w + n;
+    }
+    return 0;
+}
+
+// ============================================================================
+// 2. Output Buffer Helpers
+// ============================================================================
+
+fn out_ch(c: i64) {
+    store8(g_out + g_out_len, c);
+    g_out_len = g_out_len + 1;
+}
+
+fn out_str(s: i64) {
+    let i = 0;
+    while (true) {
+        let c = load8(s + i);
+        if (c == 0) { break; }
+        out_ch(c);
+        i = i + 1;
+    }
+}
+
+fn out_slice(ptr: i64, len: i64) {
+    let i = 0;
+    while (i < len) {
+        out_ch(load8(ptr + i));
+        i = i + 1;
+    }
+}
+
+// ============================================================================
+// 3. Swish Runtime Prelude (Emitted into Generated Swift)
+// ============================================================================
+
+fn emit_prelude() {
+    out_str("import Foundation\n\n");
+    out_str("func __swish_sh(_ cmd: String) -> String {\n");
+    out_str("    let p = Process()\n");
+    out_str("    let pipe = Pipe()\n");
+    out_str("    p.standardOutput = pipe\n");
+    out_str("    p.standardError = pipe\n");
+    out_str("    p.executableURL = URL(fileURLWithPath: \"/bin/bash\")\n");
+    out_str("    p.arguments = [\"-c\", cmd]\n");
+    out_str("    try? p.run()\n");
+    out_str("    p.waitUntilExit()\n");
+    out_str("    let data = pipe.fileHandleForReading.readDataToEndOfFile()\n");
+    out_str("    return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? \"\"\n");
+    out_str("}\n\n");
+
+    out_str("struct __SwishSys {\n");
+    out_str("    var model: String { __swish_sh(\"sysctl -n hw.model 2>/dev/null || hostname\") }\n");
+    out_str("    var cpu: String { __swish_sh(\"sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m\") }\n");
+    out_str("    var osVersion: String { __swish_sh(\"sw_vers -productVersion 2>/dev/null || uname -r\") }\n");
+    out_str("    var cores: Int { ProcessInfo.processInfo.processorCount }\n");
+    out_str("    var memoryGB: UInt64 { ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024) }\n");
+    out_str("    var hostname: String { ProcessInfo.processInfo.hostName }\n");
+    out_str("    var user: String { NSUserName() }\n");
+    out_str("    var loadPercent: String {\n");
+    out_str("        let raw = __swish_sh(\"sysctl -n vm.loadavg 2>/dev/null || cat /proc/loadavg\")\n");
+    out_str("        let clean = raw.replacingOccurrences(of: \"{\", with: \"\").replacingOccurrences(of: \"}\", with: \"\")\n");
+    out_str("        let parts = clean.split(separator: \" \")\n");
+    out_str("        let load = Double(parts.first ?? \"0\") ?? 0.0\n");
+    out_str("        let pct = (load / Double(max(1, ProcessInfo.processInfo.processorCount))) * 100.0\n");
+    out_str("        return String(format: \"%.1f\", pct)\n");
+    out_str("    }\n");
+    out_str("}\n");
+    out_str("let sys = __SwishSys()\n");
+    out_str("func __swish_sleep(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }\n\n");
+}
+
+// ============================================================================
+// 4. Swish Body Transformer
+//    Rewrites:
+//      $("...")      -> __swish_sh("...")
+//      repeat N {    -> for _ in 0..<(N) {
+//      sleep(2s)     -> sleep(2)
+//      sleep(500ms)  -> sleep(0.5)
+// ============================================================================
+
+fn emit_transformed_slice(ptr: i64, len: i64) {
+    let i = 0;
+    while (i < len) {
+        let c = load8(ptr + i);
+
+        // Preserve string literals (including triple-quoted) while still transforming \(...) inside them
+        if (c == '"') {
+            if (i + 2 < len && load8(ptr + i + 1) == '"' && load8(ptr + i + 2) == '"') {
+                out_str("\"\"\"");
+                i = i + 3;
+                while (i < len) {
+                    if (i + 2 < len && load8(ptr + i) == '"' && load8(ptr + i + 1) == '"' && load8(ptr + i + 2) == '"') {
+                        out_str("\"\"\"");
+                        i = i + 3;
+                        break;
+                    }
+                    out_ch(load8(ptr + i));
+                    i = i + 1;
+                }
+                continue;
+            }
+            out_ch('"');
+            i = i + 1;
+            while (i < len) {
+                let sc = load8(ptr + i);
+                if (sc == '\\' && i + 1 < len) {
+                    out_ch('\\');
+                    out_ch(load8(ptr + i + 1));
+                    i = i + 2;
+                    continue;
+                }
+                out_ch(sc);
+                i = i + 1;
+                if (sc == '"') { break; }
+            }
+            continue;
+        }
+
+        // Preserve line comments
+        if (c == '/' && i + 1 < len && load8(ptr + i + 1) == '/') {
+            while (i < len && load8(ptr + i) != '\n') {
+                out_ch(load8(ptr + i));
+                i = i + 1;
+            }
+            continue;
+        }
+
+        // Rewrite $( -> __swish_sh(
+        if (c == '$' && i + 1 < len && load8(ptr + i + 1) == '(') {
+            out_str("__swish_sh(");
+            i = i + 2;
+            continue;
+        }
+
+        // Rewrite repeat <expr> { -> for _ in 0..<( <expr> ) {
+        if (starts_with(ptr, i, len, "repeat") != 0 && i + 6 < len && is_space(load8(ptr + i + 6)) != 0) {
+            if (i == 0 || is_ident_char(load8(ptr + i - 1)) == 0) {
+                i = i + 6;
+                while (i < len && is_space(load8(ptr + i)) != 0) { i = i + 1; }
+                let expr_start = i;
+                while (i < len && load8(ptr + i) != '{' && load8(ptr + i) != '\n') { i = i + 1; }
+                let expr_end = i;
+                while (expr_end > expr_start && is_space(load8(ptr + expr_end - 1)) != 0) { expr_end = expr_end - 1; }
+                out_str("for _ in 0..<(");
+                out_slice(ptr + expr_start, expr_end - expr_start);
+                out_str(") ");
+                continue;
+            }
+        }
+
+        // Rewrite sleep(<num>s) -> __swish_sleep(<num>)
+        if (starts_with(ptr, i, len, "sleep(") != 0) {
+            if (i == 0 || is_ident_char(load8(ptr + i - 1)) == 0) {
+                out_str("__swish_sleep(");
+                i = i + 6;
+                while (i < len && load8(ptr + i) != ')') {
+                    let dc = load8(ptr + i);
+                    if (dc == 's' && i + 1 < len && load8(ptr + i + 1) == ')') {
+                        i = i + 1;
+                        break;
+                    }
+                    out_ch(dc);
+                    i = i + 1;
+                }
+                continue;
+            }
+        }
+
+        out_ch(c);
+        i = i + 1;
+    }
+}
+
+// ============================================================================
+// 5. Top-Level Swish Parser (handles `cli <name> { flag ... }`)
+// ============================================================================
+
+fn skip_ws_pos(pos: i64) -> i64 {
+    while (pos < g_src_len) {
+        let c = load8(g_src + pos);
+        if (is_space(c) != 0) {
+            pos = pos + 1;
+        } else if (c == '/' && pos + 1 < g_src_len && load8(g_src + pos + 1) == '/') {
+            pos = pos + 2;
+            while (pos < g_src_len && load8(g_src + pos) != '\n') { pos = pos + 1; }
+        } else {
+            break;
+        }
+    }
+    return pos;
+}
+
+fn find_matching_brace(start_brace: i64) -> i64 {
+    let depth = 0;
+    let i = start_brace;
+    while (i < g_src_len) {
+        let c = load8(g_src + i);
+        if (c == '"') {
+            if (i + 2 < g_src_len && load8(g_src + i + 1) == '"' && load8(g_src + i + 2) == '"') {
+                i = i + 3;
+                while (i < g_src_len) {
+                    if (i + 2 < g_src_len && load8(g_src + i) == '"' && load8(g_src + i + 1) == '"' && load8(g_src + i + 2) == '"') {
+                        i = i + 3;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                continue;
+            }
+            i = i + 1;
+            while (i < g_src_len) {
+                if (load8(g_src + i) == '\\' && i + 1 < g_src_len) { i = i + 2; continue; }
+                if (load8(g_src + i) == '"') { i = i + 1; break; }
+                i = i + 1;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < g_src_len && load8(g_src + i + 1) == '/') {
+            while (i < g_src_len && load8(g_src + i) != '\n') { i = i + 1; }
+            continue;
+        }
+        if (c == '{') { depth = depth + 1; }
+        if (c == '}') {
+            depth = depth - 1;
+            if (depth == 0) { return i; }
+        }
+        i = i + 1;
+    }
+    return g_src_len;
+}
+
+fn compile_cli_block(pos: i64) -> i64 {
+    // pos points right after "cli"
+    pos = skip_ws_pos(pos);
+    g_cli_name_ptr = g_src + pos;
+    let name_start = pos;
+    while (pos < g_src_len && is_ident_char(load8(g_src + pos)) != 0) { pos = pos + 1; }
+    g_cli_name_len = pos - name_start;
+
+    pos = skip_ws_pos(pos);
+    if (pos >= g_src_len || load8(g_src + pos) != '{') {
+        eprint("swish error: expected '{' after cli name\n");
+        return -1;
+    }
+    let block_end = find_matching_brace(pos);
+    pos = pos + 1;
+
+    g_flag_count = 0;
+    g_default_ptr = 0;
+    g_default_len = 0;
+
+    while (pos < block_end) {
+        pos = skip_ws_pos(pos);
+        if (pos >= block_end) { break; }
+
+        if (starts_with(g_src, pos, block_end, "flag") != 0 && is_space(load8(g_src + pos + 4)) != 0) {
+            pos = skip_ws_pos(pos + 4);
+            let fn_start = pos;
+            while (pos < block_end && is_space(load8(g_src + pos)) == 0 && load8(g_src + pos) != '{') {
+                pos = pos + 1;
+            }
+            let fn_len = pos - fn_start;
+
+            pos = skip_ws_pos(pos);
+            let desc_ptr = 0;
+            let desc_len = 0;
+            if (pos < block_end && load8(g_src + pos) == '"') {
+                pos = pos + 1;
+                desc_ptr = g_src + pos;
+                let ds = pos;
+                while (pos < block_end && load8(g_src + pos) != '"') { pos = pos + 1; }
+                desc_len = pos - ds;
+                if (pos < block_end) { pos = pos + 1; }
+            }
+
+            pos = skip_ws_pos(pos);
+            if (pos >= block_end || load8(g_src + pos) != '{') {
+                eprint("swish error: expected '{' for flag body\n");
+                return -1;
+            }
+            let b_end = find_matching_brace(pos);
+            let idx = g_flag_count;
+            store64(g_flag_name_ptr + idx * 8, g_src + fn_start);
+            store64(g_flag_name_len + idx * 8, fn_len);
+            store64(g_flag_desc_ptr + idx * 8, desc_ptr);
+            store64(g_flag_desc_len + idx * 8, desc_len);
+            store64(g_flag_body_ptr + idx * 8, g_src + pos + 1);
+            store64(g_flag_body_len + idx * 8, b_end - (pos + 1));
+            g_flag_count = g_flag_count + 1;
+            pos = b_end + 1;
+            continue;
+        }
+
+        if (starts_with(g_src, pos, block_end, "default") != 0) {
+            pos = skip_ws_pos(pos + 7);
+            if (pos < block_end && load8(g_src + pos) == '{') {
+                let b_end = find_matching_brace(pos);
+                g_default_ptr = g_src + pos + 1;
+                g_default_len = b_end - (pos + 1);
+                pos = b_end + 1;
+                continue;
+            }
+        }
+
+        pos = pos + 1;
+    }
+
+    // Emit Swift CLI argument dispatcher
+    out_str("let args = CommandLine.arguments\n");
+    out_str("if args.contains(\"--help\") || args.contains(\"-h\") {\n");
+    out_str("    print(\"Usage: ");
+    out_slice(g_cli_name_ptr, g_cli_name_len);
+    out_str(" [");
+    let i = 0;
+    while (i < g_flag_count) {
+        if (i > 0) { out_str(" | "); }
+        out_slice(load64(g_flag_name_ptr + i * 8), load64(g_flag_name_len + i * 8));
+        i = i + 1;
+    }
+    if (g_flag_count > 0) { out_str(" | "); }
+    out_str("--help]\")\n");
+
+    i = 0;
+    while (i < g_flag_count) {
+        out_str("    print(\"  ");
+        out_slice(load64(g_flag_name_ptr + i * 8), load64(g_flag_name_len + i * 8));
+        out_str(" : ");
+        out_slice(load64(g_flag_desc_ptr + i * 8), load64(g_flag_desc_len + i * 8));
+        out_str("\")\n");
+        i = i + 1;
+    }
+    out_str("    print(\"  --help : Show this help message\")\n");
+    out_str("}");
+
+    i = 0;
+    while (i < g_flag_count) {
+        out_str(" else if args.contains(\"");
+        out_slice(load64(g_flag_name_ptr + i * 8), load64(g_flag_name_len + i * 8));
+        out_str("\") {\n");
+        emit_transformed_slice(load64(g_flag_body_ptr + i * 8), load64(g_flag_body_len + i * 8));
+        out_str("\n}");
+        i = i + 1;
+    }
+
+    out_str(" else {\n");
+    if (g_default_ptr != 0) {
+        emit_transformed_slice(g_default_ptr, g_default_len);
+        out_str("\n");
+    } else {
+        out_str("    print(\"");
+        out_slice(g_cli_name_ptr, g_cli_name_len);
+        out_str(": No flags provided. Try running ");
+        out_slice(g_cli_name_ptr, g_cli_name_len);
+        out_str(" --help\")\n");
+    }
+    out_str("}\n");
+
+    return block_end + 1;
+}
+
+fn compile_swish() -> i64 {
+    g_out_len = 0;
+    emit_prelude();
+
+    let pos = 0;
+    let chunk_start = 0;
+    while (pos < g_src_len) {
+        if (starts_with(g_src, pos, g_src_len, "cli") != 0 && pos + 3 < g_src_len && is_space(load8(g_src + pos + 3)) != 0) {
+            if (pos == 0 || is_ident_char(load8(g_src + pos - 1)) == 0) {
+                if (pos > chunk_start) {
+                    emit_transformed_slice(g_src + chunk_start, pos - chunk_start);
+                }
+                let next_pos = compile_cli_block(pos + 3);
+                if (next_pos < 0) { return -1; }
+                pos = next_pos;
+                chunk_start = pos;
+                continue;
+            }
+        }
+        pos = pos + 1;
+    }
+    if (chunk_start < g_src_len) {
+        emit_transformed_slice(g_src + chunk_start, g_src_len - chunk_start);
+    }
+    return 0;
+}
+
+// ============================================================================
+// 6. Built-in Swish Language Server (LSP over JSON-RPC stdio)
+//    Provides Xcode-style autocomplete for `sys.`, `cli`, `flag`, etc.
+// ============================================================================
+
+fn lsp_resp_reset() { g_lsp_resp_len = 0; }
+
+fn lsp_resp_str(s: i64) {
+    let i = 0;
+    while (true) {
+        let c = load8(s + i);
+        if (c == 0) { break; }
+        store8(g_lsp_resp + g_lsp_resp_len, c);
+        g_lsp_resp_len = g_lsp_resp_len + 1;
+        i = i + 1;
+    }
+}
+
+fn lsp_resp_int(n: i64) {
+    let tmp = os_alloc(32);
+    let pos = 31;
+    if (n == 0) {
+        store8(tmp + pos, '0');
+        pos = pos - 1;
+    } else {
+        while (n > 0) {
+            store8(tmp + pos, '0' + (n % 10));
+            pos = pos - 1;
+            n = n / 10;
+        }
+    }
+    let i = pos + 1;
+    while (i < 32) {
+        store8(g_lsp_resp + g_lsp_resp_len, load8(tmp + i));
+        g_lsp_resp_len = g_lsp_resp_len + 1;
+        i = i + 1;
+    }
+}
+
+fn lsp_send_body() {
+    let hdr = os_alloc(64);
+    let hlen = 0;
+    let prefix = "Content-Length: ";
+    let i = 0;
+    while (i < str_len(prefix)) {
+        store8(hdr + hlen, load8(prefix + i));
+        hlen = hlen + 1;
+        i = i + 1;
+    }
+    // Append g_lsp_resp_len as decimal
+    let tmp = os_alloc(32);
+    let p = 31;
+    let n = g_lsp_resp_len;
+    if (n == 0) { store8(tmp + p, '0'); p = p - 1; }
+    while (n > 0) {
+        store8(tmp + p, '0' + (n % 10));
+        p = p - 1;
+        n = n / 10;
+    }
+    i = p + 1;
+    while (i < 32) {
+        store8(hdr + hlen, load8(tmp + i));
+        hlen = hlen + 1;
+        i = i + 1;
+    }
+    store8(hdr + hlen, 13); hlen = hlen + 1;
+    store8(hdr + hlen, 10); hlen = hlen + 1;
+    store8(hdr + hlen, 13); hlen = hlen + 1;
+    store8(hdr + hlen, 10); hlen = hlen + 1;
+
+    write_all(1, hdr, hlen);
+    write_all(1, g_lsp_resp, g_lsp_resp_len);
+}
+
+fn find_substr(buf: i64, len: i64, needle: i64) -> i64 {
+    let nlen = str_len(needle);
+    let i = 0;
+    while (i + nlen <= len) {
+        if (starts_with(buf, i, len, needle) != 0) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn extract_json_int(buf: i64, len: i64, key: i64) -> i64 {
+    let idx = find_substr(buf, len, key);
+    if (idx < 0) { return -1; }
+    let i = idx + str_len(key);
+    while (i < len && (load8(buf + i) < '0' || load8(buf + i) > '9')) { i = i + 1; }
+    let val = 0;
+    while (i < len && load8(buf + i) >= '0' && load8(buf + i) <= '9') {
+        val = val * 10 + (load8(buf + i) - '0');
+        i = i + 1;
+    }
+    return val;
+}
+
+fn lsp_read_exact(buf: i64, n: i64) -> i64 {
+    let got = 0;
+    while (got < n) {
+        let r = os_read(0, buf + got, n - got);
+        if (r <= 0) { return -1; }
+        got = got + r;
+    }
+    return got;
+}
+
+fn lsp_read_message() -> i64 {
+    let hdr = os_alloc(512);
+    let hlen = 0;
+    let ch_buf = os_alloc(8);
+    while (hlen < 500) {
+        let r = os_read(0, ch_buf, 1);
+        if (r <= 0) { return -1; }
+        store8(hdr + hlen, load8(ch_buf));
+        hlen = hlen + 1;
+        if (hlen >= 4 && load8(hdr + hlen - 4) == 13 && load8(hdr + hlen - 3) == 10 && load8(hdr + hlen - 2) == 13 && load8(hdr + hlen - 1) == 10) {
+            break;
+        }
+    }
+    let cl = extract_json_int(hdr, hlen, "Content-Length:");
+    if (cl <= 0 || cl >= LSP_CAP) { return -1; }
+    if (lsp_read_exact(g_lsp_buf, cl) < 0) { return -1; }
+    store8(g_lsp_buf + cl, 0);
+    return cl;
+}
+
+fn run_lsp() -> i64 {
+    g_lsp_buf = os_alloc(LSP_CAP);
+    g_lsp_doc = os_alloc(LSP_CAP);
+    g_lsp_resp = os_alloc(LSP_CAP);
+
+    while (true) {
+        let mlen = lsp_read_message();
+        if (mlen < 0) { break; }
+
+        let id = extract_json_int(g_lsp_buf, mlen, "\"id\":");
+
+        if (find_substr(g_lsp_buf, mlen, "\"initialize\"") >= 0) {
+            lsp_resp_reset();
+            lsp_resp_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            lsp_resp_int(id);
+            lsp_resp_str(",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"completionProvider\":{\"triggerCharacters\":[\".\",\"-\"]},\"hoverProvider\":true},\"serverInfo\":{\"name\":\"swish-lsp\",\"version\":\"0.1.0\"}}}");
+            lsp_send_body();
+            continue;
+        }
+
+        if (find_substr(g_lsp_buf, mlen, "\"textDocument/completion\"") >= 0) {
+            let is_dot = 0;
+            if (find_substr(g_lsp_buf, mlen, "\"triggerCharacter\":\".\"") >= 0 || find_substr(g_lsp_buf, mlen, "\"triggerCharacter\": \".\"") >= 0) {
+                is_dot = 1;
+            }
+            lsp_resp_reset();
+            lsp_resp_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            lsp_resp_int(id);
+            if (is_dot != 0) {
+                lsp_resp_str(",\"result\":[");
+                lsp_resp_str("{\"label\":\"model\",\"kind\":10,\"detail\":\"String\",\"documentation\":\"Hardware model identifier (hw.model)\"},");
+                lsp_resp_str("{\"label\":\"cpu\",\"kind\":10,\"detail\":\"String\",\"documentation\":\"CPU brand string\"},");
+                lsp_resp_str("{\"label\":\"osVersion\",\"kind\":10,\"detail\":\"String\",\"documentation\":\"Operating system version\"},");
+                lsp_resp_str("{\"label\":\"memoryGB\",\"kind\":10,\"detail\":\"UInt64\",\"documentation\":\"Physical RAM in gigabytes\"},");
+                lsp_resp_str("{\"label\":\"loadPercent\",\"kind\":10,\"detail\":\"String\",\"documentation\":\"Live CPU load percentage\"},");
+                lsp_resp_str("{\"label\":\"cores\",\"kind\":10,\"detail\":\"Int\",\"documentation\":\"Logical CPU core count\"},");
+                lsp_resp_str("{\"label\":\"hostname\",\"kind\":10,\"detail\":\"String\",\"documentation\":\"System host name\"},");
+                lsp_resp_str("{\"label\":\"user\",\"kind\":10,\"detail\":\"String\",\"documentation\":\"Current logged-in user\"}");
+                lsp_resp_str("]}");
+            } else {
+                lsp_resp_str(",\"result\":[");
+                lsp_resp_str("{\"label\":\"cli\",\"kind\":14,\"detail\":\"Swish CLI app\",\"insertText\":\"cli ${1:app} {\\n    flag --${2:info} \\\"${3:Description}\\\" {\\n        $0\\n    }\\n}\",\"insertTextFormat\":2},");
+                lsp_resp_str("{\"label\":\"flag\",\"kind\":14,\"detail\":\"CLI flag handler\",\"insertText\":\"flag --${1:name} \\\"${2:Description}\\\" {\\n    $0\\n}\",\"insertTextFormat\":2},");
+                lsp_resp_str("{\"label\":\"sys\",\"kind\":9,\"detail\":\"System info namespace\",\"documentation\":\"Access sys.model, sys.cpu, sys.osVersion, sys.memoryGB, sys.loadPercent, sys.cores\"},");
+                lsp_resp_str("{\"label\":\"repeat\",\"kind\":14,\"detail\":\"Repeat loop\",\"insertText\":\"repeat ${1:5} {\\n    $0\\n}\",\"insertTextFormat\":2},");
+                lsp_resp_str("{\"label\":\"sleep\",\"kind\":3,\"detail\":\"sleep(seconds)\",\"insertText\":\"sleep(${1:1}s)\",\"insertTextFormat\":2},");
+                lsp_resp_str("{\"label\":\"$()\",\"kind\":3,\"detail\":\"Run shell command\",\"insertText\":\"$(\\\"${1:cmd}\\\")\",\"insertTextFormat\":2},");
+                lsp_resp_str("{\"label\":\"print\",\"kind\":3,\"detail\":\"print(value)\",\"insertText\":\"print(\\\"${1}\\\")\",\"insertTextFormat\":2}");
+                lsp_resp_str("]}");
+            }
+            lsp_send_body();
+            continue;
+        }
+
+        if (find_substr(g_lsp_buf, mlen, "\"textDocument/hover\"") >= 0) {
+            lsp_resp_reset();
+            lsp_resp_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            lsp_resp_int(id);
+            lsp_resp_str(",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"**Swish** — Swift-for-CLI built in AUPL (`cli`, `flag`, `sys.*`, `$(\\\"cmd\\\")`, `repeat`, `sleep`)\"}}}");
+            lsp_send_body();
+            continue;
+        }
+
+        if (find_substr(g_lsp_buf, mlen, "\"shutdown\"") >= 0) {
+            lsp_resp_reset();
+            lsp_resp_str("{\"jsonrpc\":\"2.0\",\"id\":");
+            lsp_resp_int(id);
+            lsp_resp_str(",\"result\":null}");
+            lsp_send_body();
+            continue;
+        }
+
+        if (find_substr(g_lsp_buf, mlen, "\"exit\"") >= 0) {
+            break;
+        }
+    }
+    return 0;
+}
+
+// ============================================================================
+// 7. File Loading & CLI Entry Point
+// ============================================================================
+
+fn load_source(path: i64) -> i64 {
+    let fd = os_open_read(path);
+    if (fd < 0) {
+        eprint("swish error: cannot open input file\n");
+        return -1;
+    }
+    let total = 0;
+    while (true) {
+        let n = os_read(fd, g_src + total, 65536);
+        if (n <= 0) { break; }
+        total = total + n;
+    }
+    os_close(fd);
+    g_src_len = total;
+    return 0;
+}
+
+fn compile_to_binary(in_path: i64, out_path: i64) -> i64 {
+    if (load_source(in_path) < 0) { return 1; }
+    if (compile_swish() < 0) { return 1; }
+
+    let tmp_swift = "/tmp/swish_build_tmp.swift";
+    let fd = os_open_write(tmp_swift);
+    if (fd < 0) {
+        eprint("swish error: cannot write temporary swift file\n");
+        return 1;
+    }
+    write_all(fd, g_out, g_out_len);
+    os_close(fd);
+
+    let av = os_alloc(128);
+    store64(av + 0, "/usr/bin/swiftc");
+    store64(av + 8, "-O");
+    store64(av + 16, tmp_swift);
+    store64(av + 24, "-o");
+    store64(av + 32, out_path);
+    store64(av + 40, 0);
+
+    let rc = os_spawn_wait("/usr/bin/swiftc", av);
+    os_unlink(tmp_swift);
+    if (rc != 0) {
+        eprint("swish error: swiftc compilation failed\n");
+        return 1;
+    }
+    return 0;
+}
+
+fn init_buffers() {
+    g_src = os_alloc(SRC_CAP);
+    g_out = os_alloc(OUT_CAP);
+    g_flag_name_ptr = os_alloc(MAX_FLAGS * 8);
+    g_flag_name_len = os_alloc(MAX_FLAGS * 8);
+    g_flag_desc_ptr = os_alloc(MAX_FLAGS * 8);
+    g_flag_desc_len = os_alloc(MAX_FLAGS * 8);
+    g_flag_body_ptr = os_alloc(MAX_FLAGS * 8);
+    g_flag_body_len = os_alloc(MAX_FLAGS * 8);
+}
+
+fn print_usage() {
+    print("Swish 0.1.0 — Fast Swift-for-CLI language (built in AUPL)\n\n");
+    print("Usage:\n");
+    print("  swish build <file.swish> [output]   Compile .swish to native binary\n");
+    print("  swish run   <file.swish> [args...]  Compile and run immediately\n");
+    print("  swish emit  <file.swish>            Print generated Swift code\n");
+    print("  swish lsp                           Start Language Server (autocomplete)\n");
+    print("  swish --version                     Print version\n");
+}
+
+fn main(argc: i64, argv: i64) -> i64 {
+    // Capture envp (immediately after NULL terminator of argv)
+    g_envp = argv + (argc + 1) * 8;
+
+    if (argc < 2) {
+        print_usage();
+        return 0;
+    }
+
+    let cmd = load64(argv + 8);
+    if (str_eq(cmd, "--help") != 0 || str_eq(cmd, "-h") != 0) {
+        print_usage();
+        return 0;
+    }
+    if (str_eq(cmd, "--version") != 0 || str_eq(cmd, "-v") != 0) {
+        print("swish 0.1.0 (compiled with AUPL)\n");
+        return 0;
+    }
+    if (str_eq(cmd, "lsp") != 0) {
+        return run_lsp();
+    }
+
+    init_buffers();
+
+    if (str_eq(cmd, "emit") != 0) {
+        if (argc < 3) { eprint("Usage: swish emit <file.swish>\n"); return 1; }
+        if (load_source(load64(argv + 16)) < 0) { return 1; }
+        if (compile_swish() < 0) { return 1; }
+        write_all(1, g_out, g_out_len);
+        return 0;
+    }
+
+    if (str_eq(cmd, "build") != 0) {
+        if (argc < 3) { eprint("Usage: swish build <file.swish> [output]\n"); return 1; }
+        let in_path = load64(argv + 16);
+        let out_path = "a.out";
+        if (argc >= 4) { out_path = load64(argv + 24); }
+        let rc = compile_to_binary(in_path, out_path);
+        if (rc == 0) {
+            print("Built ");
+            print(out_path);
+            print("\n");
+        }
+        return rc;
+    }
+
+    if (str_eq(cmd, "run") != 0) {
+        if (argc < 3) { eprint("Usage: swish run <file.swish> [args...]\n"); return 1; }
+        let in_path = load64(argv + 16);
+        let tmp_bin = "/tmp/swish_run_bin";
+        let rc = compile_to_binary(in_path, tmp_bin);
+        if (rc != 0) { return rc; }
+
+        let av = os_alloc(512);
+        store64(av + 0, tmp_bin);
+        let i = 3;
+        while (i < argc) {
+            store64(av + (i - 2) * 8, load64(argv + i * 8));
+            i = i + 1;
+        }
+        store64(av + (argc - 2) * 8, 0);
+        let run_rc = os_spawn_wait(tmp_bin, av);
+        os_unlink(tmp_bin);
+        return run_rc;
+    }
+
+    eprint("swish error: unknown command\n");
+    print_usage();
+    return 1;
+}
