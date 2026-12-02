@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Swish Logo" width="128" height="128" />
+  <img src="./assets/logo.png" alt="Swish Logo" width="128" height="128" />
 </p>
 
 # Swish
