@@ -7,6 +7,14 @@ let nextId = 1;
 const pending = new Map();
 let recvBuf = Buffer.alloc(0);
 
+function getSwishBin() {
+  let swishBin = vscode.workspace.getConfiguration("swish").get("path") || "swish";
+  if (swishBin === "swish" && fs.existsSync("/opt/homebrew/bin/swish")) {
+    swishBin = "/opt/homebrew/bin/swish";
+  }
+  return swishBin;
+}
+
 function sendLsp(msg) {
   if (!proc || !proc.stdin.writable) return;
   const body = Buffer.from(JSON.stringify(msg), "utf8");
@@ -45,15 +53,24 @@ function handleData(chunk) {
   }
 }
 
-function activate(context) {
-  let swishBin = vscode.workspace.getConfiguration("swish").get("path") || "swish";
-  if (swishBin === "swish" && fs.existsSync("/opt/homebrew/bin/swish")) {
-    swishBin = "/opt/homebrew/bin/swish";
+function runSwishInTerminal(filePath, extraArgs = []) {
+  const swishBin = getSwishBin();
+  let term = vscode.window.terminals.find((t) => t.name === "Swish");
+  if (!term) {
+    term = vscode.window.createTerminal("Swish");
   }
+  term.show(true);
+  const argsStr = extraArgs.length ? " " + extraArgs.join(" ") : "";
+  term.sendText(`"${swishBin}" run "${filePath}"${argsStr}`);
+}
+
+function activate(context) {
+  const swishBin = getSwishBin();
   proc = cp.spawn(swishBin, ["lsp"], { stdio: ["pipe", "pipe", "pipe"] });
   proc.stdout.on("data", handleData);
   requestLsp("initialize", { processId: process.pid, rootUri: null, capabilities: {} });
 
+  // Autocompletion via swish lsp
   const provider = vscode.languages.registerCompletionItemProvider(
     "swish",
     {
@@ -82,7 +99,30 @@ function activate(context) {
     "-"
   );
 
-  context.subscriptions.push(provider);
+  // 1-click Play button in editor title bar
+  const runCmd = vscode.commands.registerCommand("swish.runFile", async () => {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) return;
+    await editor.document.save();
+    runSwishInTerminal(editor.document.uri.fsPath);
+  });
+
+  // F5 Run/Debug handler so VSCodium never asks for a marketplace debugger
+  const debugProvider = vscode.debug.registerDebugConfigurationProvider("swish", {
+    async resolveDebugConfiguration(_folder, config) {
+      const editor = vscode.window.activeTextEditor;
+      const target = (config && config.program && config.program !== "${file}")
+        ? config.program
+        : (editor ? editor.document.uri.fsPath : null);
+      if (editor) await editor.document.save();
+      if (target) {
+        runSwishInTerminal(target, (config && config.args) || []);
+      }
+      return undefined; // Handled directly in Swish terminal
+    },
+  });
+
+  context.subscriptions.push(provider, runCmd, debugProvider);
 }
 
 function deactivate() {

@@ -1,14 +1,18 @@
 {
   "name": "swish-lang",
   "displayName": "Swish",
-  "description": "Syntax highlighting and Xcode-style autocompletion (LSP) for Swish",
-  "version": "0.1.0",
-  "publisher": "AchillesOrg",
+  "description": "Syntax highlighting, Xcode-style autocompletion (LSP), and 1-click Run for Swish",
+  "version": "0.1.1",
+  "publisher": "achillesorg",
   "engines": {
     "vscode": "^1.80.0"
   },
-  "categories": ["Programming Languages"],
-  "activationEvents": ["onLanguage:swish"],
+  "categories": ["Programming Languages", "Debuggers"],
+  "activationEvents": [
+    "onLanguage:swish",
+    "onDebugResolve:swish",
+    "onCommand:swish.runFile"
+  ],
   "main": "./extension.js",
   "contributes": {
     "languages": [
@@ -26,13 +30,52 @@
         "path": "./syntaxes/swish.tmLanguage.json"
       }
     ],
+    "commands": [
+      {
+        "command": "swish.runFile",
+        "title": "Swish: Run Current File",
+        "icon": "$(play)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "resourceLangId == swish",
+          "command": "swish.runFile",
+          "group": "navigation"
+        }
+      ]
+    },
+    "debuggers": [
+      {
+        "type": "swish",
+        "label": "Swish Run",
+        "languages": ["swish"],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "program": {
+                "type": "string",
+                "default": "${file}",
+                "description": "Swish file to run"
+              },
+              "args": {
+                "type": "array",
+                "default": [],
+                "description": "CLI arguments to pass to the Swish app"
+              }
+            }
+          }
+        }
+      }
+    ],
     "configuration": {
       "title": "Swish",
       "properties": {
         "swish.path": {
           "type": "string",
           "default": "swish",
-          "description": "Path to the swish binary (used to launch `swish lsp`)."
+          "description": "Path to the swish binary (used to launch `swish lsp` and `swish run`)."
         }
       }
     }
