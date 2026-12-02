@@ -2,3 +2,4 @@
 *.aupl linguist-detectable=true
 *.swish linguist-language=Swish
 *.swish linguist-detectable=true
+editors/** linguist-vendored
