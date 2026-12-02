@@ -37,6 +37,12 @@ cli xtop {
 }
 ```
 
+## Quick Install
+
+```sh
+curl -fsSL https://hub.mandrusia.tech/AchillesOrg/Swish/raw/main/install.sh | sh
+```
+
 ## Building Swish (with AUPL)
 
 ```sh
