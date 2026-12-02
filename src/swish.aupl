@@ -525,6 +525,33 @@ fn compile_swish() -> i64 {
     let pos = 0;
     let chunk_start = 0;
     while (pos < g_src_len) {
+        let c = load8(g_src + pos);
+        // Skip string literals so "cli ..." inside strings isn't parsed as a cli block
+        if (c == '"') {
+            if (pos + 2 < g_src_len && load8(g_src + pos + 1) == '"' && load8(g_src + pos + 2) == '"') {
+                pos = pos + 3;
+                while (pos < g_src_len) {
+                    if (pos + 2 < g_src_len && load8(g_src + pos) == '"' && load8(g_src + pos + 1) == '"' && load8(g_src + pos + 2) == '"') {
+                        pos = pos + 3;
+                        break;
+                    }
+                    pos = pos + 1;
+                }
+                continue;
+            }
+            pos = pos + 1;
+            while (pos < g_src_len) {
+                if (load8(g_src + pos) == '\\' && pos + 1 < g_src_len) { pos = pos + 2; continue; }
+                if (load8(g_src + pos) == '"') { pos = pos + 1; break; }
+                pos = pos + 1;
+            }
+            continue;
+        }
+        // Skip line comments
+        if (c == '/' && pos + 1 < g_src_len && load8(g_src + pos + 1) == '/') {
+            while (pos < g_src_len && load8(g_src + pos) != '\n') { pos = pos + 1; }
+            continue;
+        }
         if (starts_with(g_src, pos, g_src_len, "cli") != 0 && pos + 3 < g_src_len && is_space(load8(g_src + pos + 3)) != 0) {
             if (pos == 0 || is_ident_char(load8(g_src + pos - 1)) == 0) {
                 if (pos > chunk_start) {
